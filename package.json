@@ -33,6 +33,7 @@
     "nodemailer": "^10.0.3",
     "opentype.js": "^2.0.2",
     "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "react-router-dom": "^7.18.3",

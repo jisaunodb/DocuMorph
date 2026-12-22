@@ -3,6 +3,13 @@ import { ToolMeta } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import {
+  renderPdfPageToDataUrl,
+  renderAllPdfPagesToDataUrls,
+  extractPdfTextClient,
+  downloadDataUrl,
+  RenderedPdfPage,
+} from '../../services/pdfClientRenderer';
+import {
   UploadCloud,
   FileText,
   Trash2,
@@ -64,11 +71,74 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
     mimeType?: string;
     textContent?: string;
   } | null>(null);
+  const [renderedPages, setRenderedPages] = useState<RenderedPdfPage[]>([]);
+  const [activePageIndex, setActivePageIndex] = useState(0);
   const [copiedText, setCopiedText] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const isDataUrl = (url?: string) => Boolean(url && url.startsWith('data:'));
+
+  const getBaseFileName = (fileName: string) => fileName.replace(/\.[^/.]+$/, '') || 'document';
+
+  const getPageFileName = (sourceName: string, pageNumber: number, totalPages: number, ext: string) => {
+    const base = getBaseFileName(sourceName);
+    return totalPages > 1 ? `${base}_page${pageNumber}.${ext}` : `${base}.${ext}`;
+  };
+
+  const handleOpenInNewTab = async (e?: React.MouseEvent) => {
+    if (!result) return;
+    const rawUrl = result.dataUrl || result.downloadUrl;
+    if (!isDataUrl(rawUrl)) return; // Let standard <a href="?inline=true"> navigate normally
+
+    if (e) e.preventDefault();
+    try {
+      const res = await fetch(rawUrl);
+      const blob = await res.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      console.warn('Could not open blob URL in new tab:', err);
+      downloadDataUrl(rawUrl, result.fileName);
+    }
+  };
+
+  const handleSelectRenderedPage = (index: number) => {
+    const page = renderedPages[index];
+    if (!page || !result) return;
+    const ext = page.mimeType === 'image/png' ? 'png' : 'jpg';
+    const sourceName = files[0]?.name || result.fileName;
+    setActivePageIndex(index);
+    setResult({
+      ...result,
+      dataUrl: page.dataUrl,
+      previewUrl: page.dataUrl,
+      previewDataUrl: page.dataUrl,
+      downloadUrl: page.dataUrl,
+      fileName: getPageFileName(sourceName, page.pageNumber, renderedPages.length, ext),
+      fileSize: page.fileSize,
+      mimeType: page.mimeType,
+    });
+  };
+
+  const handleDownloadAllPages = () => {
+    if (renderedPages.length === 0 || !result) return;
+    const sourceName = files[0]?.name || result.fileName;
+    renderedPages.forEach((page, idx) => {
+      const ext = page.mimeType === 'image/png' ? 'png' : 'jpg';
+      const pageFileName = getPageFileName(sourceName, page.pageNumber, renderedPages.length, ext);
+      setTimeout(() => downloadDataUrl(page.dataUrl, pageFileName), idx * 250);
+    });
+  };
 
   const handleCopyText = async () => {
     if (!result?.textContent) return;
@@ -85,13 +155,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
     if (!result) return;
     try {
       setIsDownloading(true);
-      if (result.dataUrl) {
-        const a = document.createElement('a');
-        a.href = result.dataUrl;
-        a.download = result.fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+      const inlineUrl = result.dataUrl || (isDataUrl(result.downloadUrl) ? result.downloadUrl : '');
+      if (inlineUrl) {
+        downloadDataUrl(inlineUrl, result.fileName);
         return;
       }
       const sourceUrl = result.downloadUrl;
@@ -138,7 +204,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
 
   const removeFile = (index: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
-    if (files.length <= 1) setResult(null);
+    if (files.length <= 1) {
+      setResult(null);
+      setRenderedPages([]);
+      setActivePageIndex(0);
+    }
   };
 
   const formatFileSize = (bytes: number) => {
@@ -158,9 +228,52 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
 
     setIsProcessing(true);
     setError(null);
+    setRenderedPages([]);
+    setActivePageIndex(0);
     setProcessingStep('Preparing document stream...');
+    const startedAt = performance.now();
+
+    const firstFile = files[0];
+    const isFirstFilePdf = Boolean(
+      firstFile &&
+        (firstFile.type === 'application/pdf' || firstFile.name.toLowerCase().endsWith('.pdf'))
+    );
 
     try {
+      // Browser-native pixel-perfect PDF -> JPG / PNG rendering via PDF.js
+      // Preserves exact Bengali/Unicode fonts, /Rotate orientation, tables, borders, and logos.
+      if ((tool.slug === 'pdf-to-jpg' || tool.slug === 'pdf-to-png') && isFirstFilePdf) {
+        try {
+          const targetFormat = tool.slug === 'pdf-to-png' ? 'png' : 'jpg';
+          setProcessingStep(`Rendering PDF page(s) to high-resolution ${targetFormat.toUpperCase()}...`);
+          const pages = await renderAllPdfPagesToDataUrls(firstFile, {
+            format: targetFormat,
+            scale: 2,
+            quality: 0.92,
+            maxPages: 15,
+          });
+          if (pages.length > 0) {
+            const firstPage = pages[0];
+            setRenderedPages(pages);
+            setActivePageIndex(0);
+            setResult({
+              dataUrl: firstPage.dataUrl,
+              previewUrl: firstPage.dataUrl,
+              previewDataUrl: firstPage.dataUrl,
+              downloadUrl: firstPage.dataUrl,
+              fileName: getPageFileName(firstFile.name, firstPage.pageNumber, pages.length, targetFormat),
+              fileSize: firstPage.fileSize,
+              mimeType: firstPage.mimeType,
+              processingTimeMs: Math.max(1, Math.round(performance.now() - startedAt)),
+              downloadId: `local_${Date.now()}`,
+            });
+            return;
+          }
+        } catch (pdfJsErr) {
+          console.warn('Client PDF.js image rendering failed, falling back to server:', pdfJsErr);
+        }
+      }
+
       const formData = new FormData();
 
       // Attach files
@@ -176,14 +289,100 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
 
       setProcessingStep('Applying document transformations...');
 
-      const res = await api.processTool(tool.slug, formData);
+      let res: any;
+      try {
+        res = await api.processTool(tool.slug, formData);
+      } catch (serverErr: any) {
+        // Client-side PDF.js fallback for pdf-to-text (handles >4.5MB Vercel payload limit seamlessly)
+        if (tool.slug === 'pdf-to-text' && isFirstFilePdf) {
+          setProcessingStep('Extracting text directly in browser...');
+          const extracted = await extractPdfTextClient(firstFile, options.textFormat !== 'clean-flow');
+          if (!extracted) {
+            throw serverErr;
+          }
+          const txtBlob = new Blob([extracted], { type: 'text/plain;charset=utf-8' });
+          const txtDataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result || ''));
+            reader.readAsDataURL(txtBlob);
+          });
+          let previewDataUrl: string | undefined;
+          try {
+            const pagePreview = await renderPdfPageToDataUrl(firstFile, {
+              pageNumber: 1,
+              format: 'jpg',
+              scale: 1.8,
+              quality: 0.9,
+            });
+            previewDataUrl = pagePreview.dataUrl;
+          } catch {
+            // Optional preview only
+          }
+          setResult({
+            dataUrl: txtDataUrl,
+            downloadUrl: txtDataUrl,
+            previewUrl: previewDataUrl,
+            previewDataUrl,
+            fileName: `${getBaseFileName(firstFile.name)}.txt`,
+            fileSize: txtBlob.size,
+            mimeType: 'text/plain',
+            textContent: extracted,
+            processingTimeMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            downloadId: `local_${Date.now()}`,
+          });
+          return;
+        }
+        throw serverErr;
+      }
 
       if (!res.success) {
         throw new Error(res.message || 'Processing failed.');
       }
 
+      const finalResult = { ...res.result };
+
+      // If output is a PDF, render the REAL transformed PDF page via PDF.js for pixel-perfect preview
+      const isOutputPdf =
+        finalResult.mimeType === 'application/pdf' ||
+        (typeof finalResult.fileName === 'string' && finalResult.fileName.toLowerCase().endsWith('.pdf'));
+
+      const isOutputImage =
+        (typeof finalResult.mimeType === 'string' && finalResult.mimeType.startsWith('image/')) ||
+        (typeof finalResult.fileName === 'string' && /\.(png|jpe?g|webp)$/i.test(finalResult.fileName));
+
+      if (isOutputPdf && (finalResult.dataUrl || finalResult.downloadUrl)) {
+        setProcessingStep('Rendering high-fidelity PDF preview...');
+        try {
+          const pdfSource = finalResult.dataUrl || finalResult.downloadUrl;
+          const rendered = await renderPdfPageToDataUrl(pdfSource, {
+            pageNumber: 1,
+            format: 'jpg',
+            scale: 1.8,
+            quality: 0.9,
+          });
+          finalResult.previewUrl = rendered.dataUrl;
+          finalResult.previewDataUrl = rendered.dataUrl;
+        } catch (previewErr) {
+          console.warn('Client PDF preview render skipped:', previewErr);
+        }
+      } else if (!isOutputImage && isFirstFilePdf) {
+        // For text/translation/office exports from PDF, show the actual original PDF page instead of text-only summary card
+        try {
+          const rendered = await renderPdfPageToDataUrl(firstFile, {
+            pageNumber: 1,
+            format: 'jpg',
+            scale: 1.8,
+            quality: 0.9,
+          });
+          finalResult.previewUrl = rendered.dataUrl;
+          finalResult.previewDataUrl = rendered.dataUrl;
+        } catch (previewErr) {
+          console.warn('Source PDF preview render skipped:', previewErr);
+        }
+      }
+
       setProcessingStep('Finalizing output file...');
-      setResult(res.result);
+      setResult(finalResult);
     } catch (err: any) {
       console.error('Conversion error:', err);
       setError(err.message || 'An error occurred during processing.');
@@ -220,6 +419,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
     setFiles([]);
     setTextInput('');
     setResult(null);
+    setRenderedPages([]);
+    setActivePageIndex(0);
     setError(null);
   };
 
@@ -316,15 +517,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
                 </button>
 
                 {/* Open in New Tab Button */}
-                <a
-                  href={`${result.downloadUrl}?inline=true`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition"
-                  title="Open file in new tab"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                </a>
+                {isDataUrl(result.dataUrl || result.downloadUrl) ? (
+                  <button
+                    type="button"
+                    onClick={handleOpenInNewTab}
+                    className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition"
+                    title="Open file in new tab"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <a
+                    href={`${result.downloadUrl}?inline=true`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition"
+                    title="Open file in new tab"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                )}
               </div>
             </div>
 
@@ -374,15 +586,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
                   </span>
                 </span>
                 <div className="flex items-center space-x-3">
-                  <a
-                    href={`${result.downloadUrl}?inline=true`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 flex items-center space-x-1 transition"
-                  >
-                    <span>Open in New Tab</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {isDataUrl(result.dataUrl || result.downloadUrl) ? (
+                    <button
+                      type="button"
+                      onClick={handleOpenInNewTab}
+                      className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 flex items-center space-x-1 transition"
+                    >
+                      <span>Open in New Tab</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  ) : (
+                    <a
+                      href={`${result.downloadUrl}?inline=true`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 flex items-center space-x-1 transition"
+                    >
+                      <span>Open in New Tab</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                   <button
                     type="button"
                     onClick={() => setIsPreviewOpen(true)}
@@ -395,26 +618,104 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
               <div className="p-4 bg-slate-100/60 flex flex-col justify-center items-center min-h-[260px]">
                 <div className="relative group max-w-full flex justify-center">
                   <img
-                    src={result.previewUrl || `/api/tools/preview/${result.downloadId}`}
+                    src={result.previewUrl || result.previewDataUrl || `/api/tools/preview/${result.downloadId}`}
                     alt={result.fileName}
                     className="max-h-80 max-w-full object-contain rounded-xl shadow-md border border-slate-200 bg-white"
                   />
                 </div>
+
+                {/* Multi-page thumbnail selector for PDF to JPG/PNG */}
+                {renderedPages.length > 1 && (
+                  <div className="w-full mt-4 pt-3 border-t border-slate-200 space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-slate-700">
+                        Rendered Pages ({renderedPages.length}) — Showing Page {activePageIndex + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleDownloadAllPages}
+                        className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg flex items-center space-x-1 transition"
+                      >
+                        <Download className="w-3 h-3 text-emerald-400" />
+                        <span>Download All ({renderedPages.length})</span>
+                      </button>
+                    </div>
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      {renderedPages.map((page, idx) => {
+                        const isActive = idx === activePageIndex;
+                        const ext = page.mimeType === 'image/png' ? 'png' : 'jpg';
+                        const sourceName = files[0]?.name || result.fileName;
+                        return (
+                          <div
+                            key={page.pageNumber}
+                            className={`flex-shrink-0 w-20 rounded-xl border-2 p-1 bg-white transition ${
+                              isActive
+                                ? 'border-emerald-500 shadow-sm'
+                                : 'border-slate-200 hover:border-slate-300'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleSelectRenderedPage(idx)}
+                              className="w-full block text-left"
+                            >
+                              <img
+                                src={page.dataUrl}
+                                alt={`Page ${page.pageNumber}`}
+                                className="w-full h-24 object-contain rounded-md bg-slate-50"
+                              />
+                              <div className="mt-1 flex items-center justify-between px-0.5">
+                                <span className="text-[10px] font-bold text-slate-700">
+                                  P{page.pageNumber}
+                                </span>
+                                <span
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    downloadDataUrl(
+                                      page.dataUrl,
+                                      getPageFileName(sourceName, page.pageNumber, renderedPages.length, ext)
+                                    );
+                                  }}
+                                  title={`Download page ${page.pageNumber}`}
+                                  className="p-0.5 text-slate-400 hover:text-emerald-600 rounded transition"
+                                >
+                                  <Download className="w-3 h-3" />
+                                </span>
+                              </div>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-3 flex items-center justify-center space-x-3 text-xs text-slate-500">
                   <span className="flex items-center space-x-1 text-emerald-700 font-medium">
                     <Check className="w-3.5 h-3.5" />
                     <span>Processed &amp; Verified</span>
                   </span>
                   <span>•</span>
-                  <a
-                    href={`${result.downloadUrl}?inline=true`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-blue-600 hover:underline flex items-center space-x-1"
-                  >
-                    <span>Open raw file in separate tab</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {isDataUrl(result.dataUrl || result.downloadUrl) ? (
+                    <button
+                      type="button"
+                      onClick={handleOpenInNewTab}
+                      className="text-blue-600 hover:underline flex items-center space-x-1"
+                    >
+                      <span>Open raw file in separate tab</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  ) : (
+                    <a
+                      href={`${result.downloadUrl}?inline=true`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-600 hover:underline flex items-center space-x-1"
+                    >
+                      <span>Open raw file in separate tab</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                 </div>
               </div>
             </div>
@@ -445,15 +746,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
                       </div>
                     </div>
                     <div className="flex items-center space-x-2">
-                      <a
-                        href={`${result.downloadUrl}?inline=true`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl flex items-center space-x-1.5 transition"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open in New Tab</span>
-                      </a>
+                      {isDataUrl(result.dataUrl || result.downloadUrl) ? (
+                        <button
+                          type="button"
+                          onClick={handleOpenInNewTab}
+                          className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl flex items-center space-x-1.5 transition"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open in New Tab</span>
+                        </button>
+                      ) : (
+                        <a
+                          href={`${result.downloadUrl}?inline=true`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl flex items-center space-x-1.5 transition"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open in New Tab</span>
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={handleDownloadFile}
@@ -476,20 +788,31 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
                   {/* Modal Content */}
                   <div className="flex-1 bg-slate-100 p-4 overflow-auto flex flex-col items-center justify-center min-h-[60vh]">
                     <img
-                      src={result.previewUrl || `/api/tools/preview/${result.downloadId}`}
+                      src={result.previewUrl || result.previewDataUrl || `/api/tools/preview/${result.downloadId}`}
                       alt={result.fileName}
                       className="max-h-[75vh] max-w-full object-contain rounded-2xl shadow-xl border border-slate-200 bg-white"
                     />
                     <div className="mt-4 flex items-center space-x-4">
-                      <a
-                        href={`${result.downloadUrl}?inline=true`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-4 py-2 bg-white text-slate-800 text-xs font-semibold rounded-xl border border-slate-300 hover:bg-slate-50 flex items-center space-x-2 shadow-xs transition"
-                      >
-                        <ExternalLink className="w-4 h-4 text-slate-500" />
-                        <span>Open full document in reader tab</span>
-                      </a>
+                      {isDataUrl(result.dataUrl || result.downloadUrl) ? (
+                        <button
+                          type="button"
+                          onClick={handleOpenInNewTab}
+                          className="px-4 py-2 bg-white text-slate-800 text-xs font-semibold rounded-xl border border-slate-300 hover:bg-slate-50 flex items-center space-x-2 shadow-xs transition"
+                        >
+                          <ExternalLink className="w-4 h-4 text-slate-500" />
+                          <span>Open full document in reader tab</span>
+                        </button>
+                      ) : (
+                        <a
+                          href={`${result.downloadUrl}?inline=true`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-4 py-2 bg-white text-slate-800 text-xs font-semibold rounded-xl border border-slate-300 hover:bg-slate-50 flex items-center space-x-2 shadow-xs transition"
+                        >
+                          <ExternalLink className="w-4 h-4 text-slate-500" />
+                          <span>Open full document in reader tab</span>
+                        </a>
+                      )}
                     </div>
                   </div>
                 </div>
