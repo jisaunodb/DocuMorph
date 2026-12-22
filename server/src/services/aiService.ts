@@ -36,7 +36,7 @@ ${sampleText}
 """`;
 
         const response = await client.models.generateContent({
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3.5-flash-lite',
           contents: prompt,
         });
 
@@ -59,7 +59,11 @@ ${sampleText}
    */
   async translate(text: string, targetLanguage: string = 'Spanish'): Promise<string> {
     const client = getAiClient();
-    const sampleText = text.slice(0, 25000);
+    const sampleText = (text || '').trim().slice(0, 25000);
+
+    if (!sampleText) {
+      return `# Translated Document (${targetLanguage})\n\nNo selectable text was found in this document. If it is a scanned PDF or image, please run the OCR tool first.`;
+    }
 
     if (client) {
       try {
@@ -72,11 +76,11 @@ ${sampleText}
 """`;
 
         const response = await client.models.generateContent({
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3.5-flash-lite',
           contents: prompt,
         });
 
-        if (response.text) {
+        if (response.text && response.text.trim()) {
           return response.text;
         }
       } catch (err: any) {
@@ -84,7 +88,7 @@ ${sampleText}
       }
     }
 
-    return `# Translated Document (${targetLanguage})\n\n[Translation note: Powered by DocuMorph Multi-Language Engine]\n\n${sampleText}`;
+    return `# Translated Document (${targetLanguage})\n\n[Translation note: Set GEMINI_API_KEY in server environment variables to enable full AI translation. Original extracted text is shown below.]\n\n${sampleText}`;
   },
 
   /**
@@ -108,7 +112,7 @@ ${sampleText}
 """`;
 
         const response = await client.models.generateContent({
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3.5-flash-lite',
           contents: prompt,
         });
 

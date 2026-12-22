@@ -543,76 +543,191 @@ export const pdfService = {
   },
 
   /**
-   * Extract text from PDF streams for PDF to Text, AI Intelligence, Summarizer, Translate, Markdown
+   * Extract text from PDF streams for PDF to Text, AI Intelligence, Summarizer, Translate, Markdown.
+   * Uses `unpdf` (serverless-ready PDF.js with full /ToUnicode CMap, Identity-H, CIDFont,
+   * Type1/TrueType encoding, and Unicode/Bengali/CJK support) with a sanitized fallback.
    */
   async extractTextFromPdf(pdfBuffer: Buffer): Promise<string> {
+    const cleanExtractedText = (input: string): string =>
+      input
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/g, '')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    // 1. Primary: unpdf (full PDF.js font encoding & /ToUnicode CMap decoding)
+    try {
+      const { getDocumentProxy, extractText } = await import('unpdf');
+      const data = new Uint8Array(
+        pdfBuffer.buffer.slice(pdfBuffer.byteOffset, pdfBuffer.byteOffset + pdfBuffer.byteLength)
+      );
+      const pdf = await getDocumentProxy(data);
+      try {
+        const result = await extractText(pdf, { mergePages: false });
+        const pages = Array.isArray(result.text) ? result.text : [String(result.text || '')];
+        const formattedPages: string[] = [];
+
+        for (let i = 0; i < pages.length; i++) {
+          const cleaned = cleanExtractedText(pages[i] || '');
+          if (cleaned.length > 0) {
+            formattedPages.push(`--- Page ${i + 1} ---\n${cleaned}`);
+          }
+        }
+
+        if (formattedPages.length > 0) {
+          return formattedPages.join('\n\n');
+        }
+      } finally {
+        await pdf.loadingTask?.destroy?.().catch(() => {});
+      }
+    } catch (unpdfErr: any) {
+      console.warn('[PDF Extract] unpdf engine fallback:', unpdfErr?.message || unpdfErr);
+    }
+
+    // 2. Fallback: pdf-lib parser with /ToUnicode CMap support & printable-character sanity check
     try {
       const doc = await PDFDocument.load(pdfBuffer, { ignoreEncryption: true });
       const pageCount = doc.getPageCount();
       const extractedPages: string[] = [];
 
-      // Helper to decode a single stream's text tokens
-      const decodeStreamTokens = (streamStr: string): string[] => {
-        const tokens: string[] = [];
-
-        // 1. Literal strings: (text) Tj
-        const litTjRegex = /\(([^)\\]*(?:\\.[^)\\]*)*)\)\s*Tj/g;
-        let m: RegExpExecArray | null;
-        while ((m = litTjRegex.exec(streamStr)) !== null) {
-          const raw = m[1]
-            .replace(/\\([()\\])/g, '$1')
-            .replace(/\\n/g, '\n')
-            .replace(/\\r/g, '')
-            .replace(/\\t/g, ' ')
-            .trim();
-          if (raw) tokens.push(raw);
-        }
-
-        // 2. Hex strings: <hex> Tj
-        const hexTjRegex = /<([0-9a-fA-F]+)>\s*Tj/g;
-        while ((m = hexTjRegex.exec(streamStr)) !== null) {
-          try {
-            const decoded = Buffer.from(m[1], 'hex').toString('utf-8').trim();
-            if (decoded) tokens.push(decoded);
-          } catch {
-            // Ignore corrupted hex sequences
+      // Collect /ToUnicode CMaps across all font dictionaries so CID glyph IDs decode cleanly
+      const cmapTables = new Map<number, string>();
+      const parseCMap = (cmapText: string) => {
+        // beginbfchar ... endbfchar
+        const charBlocks = cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g);
+        for (const block of charBlocks) {
+          const entries = block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+          for (const e of entries) {
+            const src = parseInt(e[1], 16);
+            const dstHex = e[2];
+            let dst = '';
+            for (let k = 0; k + 3 < dstHex.length; k += 4) {
+              dst += String.fromCharCode(parseInt(dstHex.slice(k, k + 4), 16));
+            }
+            if (!isNaN(src) && dst) cmapTables.set(src, dst);
           }
         }
-
-        // 3. TJ array operators: [(Part 1) 20 (Part 2)] TJ or [<hex> 10 <hex>] TJ
-        const tjArrayRegex = /\[([^\]]+)\]\s*TJ/g;
-        while ((m = tjArrayRegex.exec(streamStr)) !== null) {
-          const arrContent = m[1];
-          const parts: string[] = [];
-
-          // Literals inside array
-          const litArrRegex = /\(([^)\\]*(?:\\.[^)\\]*)*)\)/g;
-          let am: RegExpExecArray | null;
-          while ((am = litArrRegex.exec(arrContent)) !== null) {
-            const piece = am[1].replace(/\\([()\\])/g, '$1').trim();
-            if (piece) parts.push(piece);
-          }
-
-          // Hex inside array
-          const hexArrRegex = /<([0-9a-fA-F]+)>/g;
-          while ((am = hexArrRegex.exec(arrContent)) !== null) {
-            try {
-              const decoded = Buffer.from(am[1], 'hex').toString('utf-8').trim();
-              if (decoded) parts.push(decoded);
-            } catch {
-              // Ignore
+        // beginbfrange ... endbfrange
+        const rangeBlocks = cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g);
+        for (const block of rangeBlocks) {
+          const ranges = block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+          for (const r of ranges) {
+            const start = parseInt(r[1], 16);
+            const end = parseInt(r[2], 16);
+            let dstCode = parseInt(r[3], 16);
+            if (!isNaN(start) && !isNaN(end) && !isNaN(dstCode) && end - start < 4096) {
+              for (let code = start; code <= end; code++) {
+                cmapTables.set(code, String.fromCodePoint(dstCode++));
+              }
             }
           }
+        }
+      };
 
-          if (parts.length > 0) {
-            tokens.push(parts.join(' '));
+      for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+        if (obj && typeof (obj as any).getContents === 'function') {
+          let buf = Buffer.from((obj as any).getContents());
+          try {
+            buf = zlib.inflateSync(buf);
+          } catch {
+            // Uncompressed
+          }
+          const str = buf.toString('latin1');
+          if (str.includes('beginbfchar') || str.includes('beginbfrange')) {
+            parseCMap(str);
           }
         }
+      }
 
+      const decodeHexToken = (hex: string): string => {
+        if (cmapTables.size > 0 && hex.length % 4 === 0) {
+          let out = '';
+          let mapped = 0;
+          for (let i = 0; i + 3 < hex.length; i += 4) {
+            const code = parseInt(hex.slice(i, i + 4), 16);
+            if (cmapTables.has(code)) {
+              out += cmapTables.get(code)!;
+              mapped++;
+            } else {
+              out += String.fromCharCode(code);
+            }
+          }
+          if (mapped > 0) return out;
+        }
+        const buf = Buffer.from(hex, 'hex');
+        // Check UTF-16BE BOM or even-length null-interleaved ASCII
+        if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+          let out = '';
+          for (let i = 2; i + 1 < buf.length; i += 2) {
+            out += String.fromCharCode((buf[i] << 8) | buf[i + 1]);
+          }
+          return out;
+        }
+        return buf.toString('utf-8');
+      };
+
+      const isReadableText = (text: string): boolean => {
+        if (!text) return false;
+        let bad = 0;
+        for (let i = 0; i < text.length; i++) {
+          const c = text.charCodeAt(i);
+          if (c === 0xfffd || (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d)) {
+            bad++;
+          }
+        }
+        return bad / text.length < 0.15;
+      };
+
+      const decodeStreamTokens = (streamStr: string): string[] => {
+        const tokens: string[] = [];
+        const opRegex = /\(([^)\\]*(?:\\.[^)\\]*)*)\)\s*Tj|<([0-9a-fA-F]+)>\s*Tj|\[([^\]]+)\]\s*TJ/g;
+        let m: RegExpExecArray | null;
+        while ((m = opRegex.exec(streamStr)) !== null) {
+          if (m[1] !== undefined) {
+            const raw = m[1]
+              .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)))
+              .replace(/\\([()\\])/g, '$1')
+              .replace(/\\n/g, '\n')
+              .replace(/\\r/g, '')
+              .replace(/\\t/g, ' ')
+              .trim();
+            if (raw && isReadableText(raw)) tokens.push(raw);
+          } else if (m[2] !== undefined) {
+            try {
+              const decoded = decodeHexToken(m[2]).trim();
+              if (decoded && isReadableText(decoded)) tokens.push(decoded);
+            } catch {
+              // Ignore invalid hex
+            }
+          } else if (m[3] !== undefined) {
+            const parts: string[] = [];
+            const innerRegex = /\(([^)\\]*(?:\\.[^)\\]*)*)\)|<([0-9a-fA-F]+)>|(-?\d+(?:\.\d+)?)/g;
+            let am: RegExpExecArray | null;
+            while ((am = innerRegex.exec(m[3])) !== null) {
+              if (am[1] !== undefined) {
+                const piece = am[1]
+                  .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)))
+                  .replace(/\\([()\\])/g, '$1');
+                if (piece) parts.push(piece);
+              } else if (am[2] !== undefined) {
+                try {
+                  parts.push(decodeHexToken(am[2]));
+                } catch {
+                  // Ignore
+                }
+              } else if (am[3] !== undefined && parseFloat(am[3]) < -120) {
+                parts.push(' ');
+              }
+            }
+            const joined = cleanExtractedText(parts.join(''));
+            if (joined && isReadableText(joined)) tokens.push(joined);
+          }
+        }
         return tokens;
       };
 
-      // Extract page by page
       const pages = doc.getPages();
       for (let i = 0; i < pages.length; i++) {
         const page = pages[i];
@@ -649,35 +764,10 @@ export const pdfService = {
         }
       }
 
-      // If page-level contents were empty, fallback to inspecting all indirect objects
-      if (extractedPages.length === 0) {
-        const fallbackTokens: string[] = [];
-        for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
-          if (obj && typeof (obj as any).getContents === 'function') {
-            let rawBuf = Buffer.from((obj as any).getContents());
-            try {
-              rawBuf = zlib.inflateSync(rawBuf);
-            } catch {
-              // Ignore
-            }
-            const tokens = decodeStreamTokens(rawBuf.toString('latin1'));
-            if (tokens.length > 0) {
-              fallbackTokens.push(...tokens);
-            }
-          }
-        }
-
-        if (fallbackTokens.length > 0) {
-          extractedPages.push(fallbackTokens.join('\n\n'));
-        }
-      }
-
-      // If document text was found
       if (extractedPages.length > 0) {
-        return extractedPages.join('\n\n');
+        return cleanExtractedText(extractedPages.join('\n\n'));
       }
 
-      // If no text tokens were embedded (e.g. image-only PDF scan), provide document metadata
       const meta = [
         `=== Document Information ===`,
         `Title: ${doc.getTitle() || 'Untitled Document'}`,
@@ -685,7 +775,7 @@ export const pdfService = {
         `Subject: ${doc.getSubject() || 'N/A'}`,
         `Page Count: ${pageCount} pages`,
         `Creation Date: ${doc.getCreationDate() ? doc.getCreationDate()?.toISOString() : 'Unknown'}`,
-        `\nNote: This document appears to be scanned or rasterized without embedded text streams. For scanned image documents, use the "OCR PDF" tool to extract optical character text.`,
+        `\nNote: This document appears to be scanned or rasterized without selectable embedded text. For scanned image documents, please use the "OCR PDF" tool to extract text.`,
       ];
 
       return meta.join('\n');

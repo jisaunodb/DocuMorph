@@ -853,7 +853,11 @@ export const toolController = {
         } else {
           // Generate high-resolution visual card for markdown, text, word, excel, pptx
           const previewText = outputMimeType.startsWith('text/')
-            ? outputBuffer.toString('utf-8').slice(0, 400).replace(/[<>&"']/g, ' ')
+            ? outputBuffer
+                .toString('utf-8')
+                .slice(0, 400)
+                .replace(/[\u0000-\u0009\u000B-\u001F\u007F\uFFFD]/g, '')
+                .replace(/[<>&"']/g, ' ')
             : `Extracted Document: ${outputFileName} (${(outputBuffer.length / 1024).toFixed(1)} KB)`;
           const lines = previewText.split('\n').filter((l) => l.trim().length > 0).slice(0, 10);
           const lineElements = lines
