@@ -1,9 +1,10 @@
 {
   "version": 2,
   "functions": {
-    "api/index.ts": {
+    "api/index.mjs": {
       "memory": 1024,
-      "maxDuration": 60
+      "maxDuration": 60,
+      "includeFiles": "api/_app.mjs"
     }
   },
   "rewrites": [
