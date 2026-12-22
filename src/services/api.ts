@@ -26,20 +26,24 @@ async function safeJson<T = any>(
     try {
       return JSON.parse(text);
     } catch {
-      // Handle plain-text Vercel serverless errors gracefully
+      // Handle plain-text Vercel serverless errors with accurate guidance
+      const isPayloadTooLarge =
+        res.status === 413 || text.includes('FUNCTION_PAYLOAD_TOO_LARGE') || text.includes('Request Entity Too Large');
       const isServerlessError =
         text.includes('FUNCTION_INVOCATION_FAILED') ||
         text.includes('A server error has occurred') ||
         text.includes('Internal Server Error');
 
-      const message = isServerlessError
-        ? 'Server operating in resilient fallback mode.'
-        : text.slice(0, 120);
+      const message = isPayloadTooLarge
+        ? 'File is too large for serverless upload (max 4.5MB on Vercel). Please try a smaller file.'
+        : isServerlessError
+        ? 'Serverless function failed to execute (HTTP 500). Please try again or check server logs.'
+        : text.slice(0, 140);
 
       return {
         success: false,
         message,
-        code: 'NON_JSON_RESPONSE',
+        code: isPayloadTooLarge ? 'PAYLOAD_TOO_LARGE' : 'NON_JSON_RESPONSE',
         status: res.status,
       } as unknown as T;
     }

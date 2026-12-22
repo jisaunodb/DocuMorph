@@ -90,8 +90,8 @@ export const processedFileStore = new Map<
   }
 >();
 
-// Clean files older than 2 hours periodically
-setInterval(() => {
+// Clean files older than 2 hours periodically (unref prevents pinning serverless event loop)
+const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [id, item] of processedFileStore.entries()) {
     if (now - item.createdAt > 2 * 60 * 60 * 1000) {
@@ -99,6 +99,9 @@ setInterval(() => {
     }
   }
 }, 30 * 60 * 1000);
+if (typeof (cleanupTimer as any)?.unref === 'function') {
+  (cleanupTimer as any).unref();
+}
 
 export function saveProcessedOutput(
   buffer: Buffer,
@@ -943,13 +946,26 @@ export const toolController = {
         });
       }
 
+      // Include inline base64 data URLs for small-to-medium outputs so preview & download
+      // remain 100% reliable across stateless Vercel serverless containers.
+      const dataUrl =
+        outputBuffer.length <= 2.5 * 1024 * 1024
+          ? `data:${outputMimeType};base64,${outputBuffer.toString('base64')}`
+          : undefined;
+      const previewDataUrl =
+        previewBuffer && previewBuffer.length <= 1.5 * 1024 * 1024
+          ? `data:${previewMimeType};base64,${previewBuffer.toString('base64')}`
+          : undefined;
+
       return res.json({
         success: true,
         message: `${conversionTypeName} completed successfully!`,
         result: {
           downloadId: saveResult.downloadId,
           downloadUrl: saveResult.downloadUrl,
-          previewUrl: saveResult.previewUrl,
+          previewUrl: previewDataUrl || saveResult.previewUrl,
+          dataUrl,
+          previewDataUrl,
           fileName: outputFileName,
           fileSize: saveResult.size,
           mimeType: outputMimeType,

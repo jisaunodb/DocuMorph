@@ -8,10 +8,14 @@ export async function connectDB(): Promise<boolean> {
     return false;
   }
 
+  if (mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) {
+    return true;
+  }
+
   try {
     console.log('[Database] Connecting to MongoDB Atlas...');
     await mongoose.connect(config.mongoUri, {
-      serverSelectionTimeoutMS: 8000,
+      serverSelectionTimeoutMS: 5000,
       dbName: 'documorph',
     });
     console.log('[Database] MongoDB Atlas connected successfully to database: documorph');

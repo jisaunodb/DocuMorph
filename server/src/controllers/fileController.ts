@@ -1,13 +1,24 @@
 import { Response } from 'express';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { AuthRequest } from '../middleware/auth';
 import { dataStore } from '../services/dataStore';
 import { uploadToCloudinary } from '../config/cloudinary';
 
-const UPLOAD_DIR = path.join(process.cwd(), 'uploads', 'files');
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const isServerless =
+  !!process.env.VERCEL ||
+  !!process.env.AWS_LAMBDA_FUNCTION_NAME ||
+  !!process.env.LAMBDA_TASK_ROOT;
+const BASE_UPLOAD_DIR = isServerless ? os.tmpdir() : process.cwd();
+const UPLOAD_DIR = path.join(BASE_UPLOAD_DIR, 'uploads', 'files');
+
+try {
+  if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  }
+} catch {
+  // Read-only filesystem fallback: rely on Cloudinary / in-memory buffer
 }
 
 export const fileController = {
@@ -189,7 +200,7 @@ export const fileController = {
       }
 
       // Check processed folder if created from a tool
-      const processedDir = path.join(process.cwd(), 'uploads', 'processed');
+      const processedDir = path.join(BASE_UPLOAD_DIR, 'uploads', 'processed');
       if (fs.existsSync(processedDir)) {
         const files = fs.readdirSync(processedDir);
         const match = files.find((f) => f.includes(file.originalName) || f.includes(file.currentName));

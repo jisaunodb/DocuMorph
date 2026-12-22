@@ -54,6 +54,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
   const [result, setResult] = useState<{
     downloadUrl: string;
     previewUrl?: string;
+    dataUrl?: string;
+    previewDataUrl?: string;
+    cloudinaryUrl?: string;
     fileName: string;
     fileSize: number;
     processingTimeMs: number;
@@ -82,7 +85,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
     if (!result) return;
     try {
       setIsDownloading(true);
-      const blob = await api.downloadProcessedBlob(result.downloadUrl);
+      if (result.dataUrl) {
+        const a = document.createElement('a');
+        a.href = result.dataUrl;
+        a.download = result.fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        return;
+      }
+      const sourceUrl = result.downloadUrl;
+      const blob = await api.downloadProcessedBlob(sourceUrl);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -93,7 +106,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({ tool }) => {
       setTimeout(() => window.URL.revokeObjectURL(url), 2000);
     } catch (e: any) {
       console.warn('Direct blob download fallback:', e);
-      window.open(result.downloadUrl, '_blank');
+      window.open(result.cloudinaryUrl || result.downloadUrl, '_blank');
     } finally {
       setIsDownloading(false);
     }

@@ -13,14 +13,28 @@ import paymentRoutes from './routes/paymentRoutes';
 const app = express();
 
 // Vercel Serverless URL Normalization Middleware:
-// When Vercel rewrites /api/(.*) to /api, it supplies the original route in x-matched-path.
-// Restoring req.url ensures Express routing matches accurately across both local & Vercel serverless.
-app.use((req, res, next) => {
-  const matchedPath = (req.headers['x-matched-path'] as string) || (req.headers['x-now-route-matches'] as string);
-  if (matchedPath && typeof matchedPath === 'string') {
+// Restores the original request path when vercel.json rewrites /api/* -> /api/index?__path=/api/*
+app.use((req, _res, next) => {
+  const forwardedPath = req.query?.__path;
+  if (typeof forwardedPath === 'string' && forwardedPath.startsWith('/')) {
+    try {
+      const urlObj = new URL(req.url, 'http://localhost');
+      urlObj.searchParams.delete('__path');
+      const qs = urlObj.searchParams.toString();
+      req.url = forwardedPath + (qs ? `?${qs}` : '');
+    } catch {
+      req.url = forwardedPath;
+    }
+  } else if (
+    (req.url === '/api' || req.url === '/api/' || req.url.startsWith('/api/index')) &&
+    typeof req.headers['x-matched-path'] === 'string' &&
+    req.headers['x-matched-path'].startsWith('/api/') &&
+    !req.headers['x-matched-path'].startsWith('/api/index') &&
+    !req.headers['x-matched-path'].includes('[')
+  ) {
     const queryIndex = req.url.indexOf('?');
     const queryString = queryIndex !== -1 ? req.url.substring(queryIndex) : '';
-    req.url = matchedPath + queryString;
+    req.url = req.headers['x-matched-path'] + queryString;
   }
   next();
 });

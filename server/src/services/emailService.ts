@@ -1,4 +1,5 @@
 import nodemailer, { type Transporter } from 'nodemailer';
+import mongoose from 'mongoose';
 import { config } from '../config/env';
 import { ActivityLogModel } from '../models/ActivityLog';
 
@@ -167,6 +168,7 @@ class EmailService {
   }
 
   private async logEmailSent(email: string, name: string, status: string) {
+    if (mongoose.connection.readyState !== 1) return;
     try {
       await ActivityLogModel.create({
         _id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
