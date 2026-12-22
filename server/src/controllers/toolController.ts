@@ -2,6 +2,7 @@ import { Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { rasterizeSvgOrFallback, getSharp, createPureJsPng } from '../services/imageRasterizer';
+import { buildPreviewCardSvg } from '../services/svgTextRenderer';
 import { AuthRequest } from '../middleware/auth';
 import { pdfService } from '../services/pdfService';
 import { ocrService } from '../services/ocrService';
@@ -851,29 +852,19 @@ export const toolController = {
           previewBuffer = await pdfService.pdfToImage(outputBuffer, 'jpg', outputFileName);
           previewMimeType = 'image/jpeg';
         } else {
-          // Generate high-resolution visual card for markdown, text, word, excel, pptx
+          // Generate high-resolution vector-outlined visual card (zero <text> tags / zero tofu boxes on Vercel)
           const previewText = outputMimeType.startsWith('text/')
             ? outputBuffer
                 .toString('utf-8')
-                .slice(0, 400)
+                .slice(0, 900)
                 .replace(/[\u0000-\u0009\u000B-\u001F\u007F\uFFFD]/g, '')
-                .replace(/[<>&"']/g, ' ')
-            : `Extracted Document: ${outputFileName} (${(outputBuffer.length / 1024).toFixed(1)} KB)`;
-          const lines = previewText.split('\n').filter((l) => l.trim().length > 0).slice(0, 10);
-          const lineElements = lines
-            .map((line, idx) => `<text x="70" y="${170 + idx * 26}" fill="#334155" font-size="14" font-family="monospace">${line.slice(0, 75)}</text>`)
-            .join('\n');
-
-          const svg = `<svg width="800" height="600" xmlns="http://www.w3.org/2000/svg">
-            <rect width="100%" height="100%" fill="#f8fafc"/>
-            <rect x="40" y="40" width="720" height="520" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
-            <rect x="40" y="40" width="720" height="70" rx="16" fill="#0f172a"/>
-            <text x="70" y="82" fill="#ffffff" font-size="20" font-family="sans-serif" font-weight="bold">${outputFileName.slice(0, 45)}</text>
-            <text x="650" y="82" fill="#10b981" font-size="13" font-family="sans-serif" font-weight="bold">READY</text>
-            ${lineElements}
-            <rect x="70" y="480" width="220" height="36" rx="8" fill="#0f172a"/>
-            <text x="95" y="503" fill="#10b981" font-size="13" font-family="sans-serif" font-weight="bold">✓ DocuMorph Verified</text>
-          </svg>`;
+            : `Document processed and saved successfully.\nFile: ${outputFileName}\nSize: ${(outputBuffer.length / 1024).toFixed(1)} KB\nFormat: ${outputMimeType}`;
+          const svg = buildPreviewCardSvg({
+            title: outputFileName,
+            subtitle: `${conversionTypeName}  -  ${(outputBuffer.length / 1024).toFixed(1)} KB`,
+            badge: 'READY',
+            lines: previewText.split('\n'),
+          });
           previewBuffer = await rasterizeSvgOrFallback(svg, 'jpg', { title: outputFileName });
           previewMimeType = 'image/jpeg';
         }
@@ -1083,16 +1074,17 @@ export const toolController = {
       }
 
       try {
-        const svg = `<svg width="800" height="600" xmlns="http://www.w3.org/2000/svg">
-          <rect width="100%" height="100%" fill="#f8fafc"/>
-          <rect x="40" y="40" width="720" height="520" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
-          <rect x="40" y="40" width="720" height="70" rx="16" fill="#0f172a"/>
-          <text x="70" y="82" fill="#ffffff" font-size="20" font-family="sans-serif" font-weight="bold">${item.filename.slice(0, 45)}</text>
-          <text x="70" y="180" fill="#334155" font-size="16" font-family="sans-serif">Document Processed Successfully</text>
-          <text x="70" y="210" fill="#64748b" font-size="14" font-family="sans-serif">Size: ${(item.buffer.length / 1024).toFixed(1)} KB • Type: ${item.mimeType}</text>
-          <rect x="70" y="480" width="220" height="36" rx="8" fill="#0f172a"/>
-          <text x="95" y="503" fill="#10b981" font-size="13" font-family="sans-serif" font-weight="bold">✓ DocuMorph Verified</text>
-        </svg>`;
+        const svg = buildPreviewCardSvg({
+          title: item.filename,
+          subtitle: `Size: ${(item.buffer.length / 1024).toFixed(1)} KB  -  Type: ${item.mimeType}`,
+          badge: 'READY',
+          lines: [
+            'Document Processed Successfully',
+            '',
+            'Your file has been converted and verified cleanly.',
+            'Use the Download button to save it to your device.',
+          ],
+        });
         const img = await rasterizeSvgOrFallback(svg, 'jpg', { title: item.filename });
         res.setHeader('Content-Type', 'image/jpeg');
         return res.send(img);

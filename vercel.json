@@ -4,7 +4,7 @@
     "api/index.mjs": {
       "memory": 1024,
       "maxDuration": 60,
-      "includeFiles": "api/_app.mjs"
+      "includeFiles": "api/{_app.mjs,fonts/**}"
     }
   },
   "rewrites": [

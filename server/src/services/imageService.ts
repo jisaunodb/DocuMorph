@@ -1,4 +1,5 @@
 import { getSharp, createPureJsPng, createPureJsJpeg } from './imageRasterizer';
+import { buildWatermarkSvg } from './svgTextRenderer';
 
 export interface PngCompressOptions {
   level?: 'low' | 'medium' | 'high';
@@ -268,24 +269,14 @@ export const imageService = {
       const width = metadata.width || 800;
       const height = metadata.height || 600;
 
-      const svgOverlay = `
-        <svg width="${width}" height="${height}">
-          <style>
-            .wm-text {
-              font-family: Arial, Helvetica, sans-serif;
-              font-size: ${fontSize}px;
-              font-weight: bold;
-              fill: ${color};
-              fill-opacity: ${opacity};
-              text-anchor: middle;
-              dominant-baseline: middle;
-            }
-          </style>
-          <g transform="translate(${width / 2}, ${height / 2}) rotate(-30)">
-            <text class="wm-text" x="0" y="0">${text.replace(/[<>&]/g, '')}</text>
-          </g>
-        </svg>
-      `;
+      const svgOverlay = buildWatermarkSvg({
+        width,
+        height,
+        text,
+        opacity,
+        fontSize,
+        color,
+      });
 
       return await sharp(buffer)
         .composite([

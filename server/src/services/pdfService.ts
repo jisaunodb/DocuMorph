@@ -1,5 +1,6 @@
 import { PDFDocument, rgb, degrees, StandardFonts, PDFName, PDFRawStream } from 'pdf-lib';
 import { rasterizeSvgOrFallback, getSharp, createPureJsPng } from './imageRasterizer';
+import { renderVectorText, wrapTextToLines } from './svgTextRenderer';
 import zlib from 'zlib';
 
 export interface WatermarkOptions {
@@ -380,11 +381,106 @@ export const pdfService = {
         }
       }
 
-      // 2. High-resolution vector document render via SVG + sharp
+      // 2. High-resolution vector document render using opentype.js SVG <path> outlines.
+      // Eliminates tofu boxes (□□□) on Vercel / AWS Lambda containers lacking system fonts.
       const width = 1200;
       const height = 1697; // A4 aspect ratio at crisp 150 DPI
-      const cleanTitle = (meta.title || 'Converted PDF Document').replace(/[<>&]/g, '');
-      const cleanAuthor = (meta.author || 'Author').replace(/[<>&]/g, '');
+      const cleanTitle = meta.title || 'Converted PDF Document';
+      const cleanAuthor = meta.author || 'DocuMorph User';
+
+      // Extract real text content so the rendered image shows actual document text
+      let bodyText = '';
+      try {
+        const extracted = await this.extractTextFromPdf(pdfBuffer);
+        bodyText = extracted.replace(/^--- Page \d+ ---\n+/gm, '').trim();
+      } catch {
+        bodyText = '';
+      }
+
+      const contentLines = bodyText
+        ? wrapTextToLines(bodyText, 20, 900, 26, 'normal')
+        : [
+            `Total Document Pages: ${pageCount}`,
+            `Source File: ${fileName}`,
+            `Export Format: ${format.toUpperCase()} (${width}x${height} px)`,
+            `Rendering Engine: DocuMorph Vector Rasterizer`,
+            '',
+            'No selectable embedded text layer was found on page 1.',
+            'If this is a scanned document, use the OCR PDF tool to extract text.',
+          ];
+
+      const headerTitleEl = renderVectorText('DOCUMORPH DOCUMENT EXPORT', {
+        x: 110,
+        y: 122,
+        size: 26,
+        fill: '#ffffff',
+        weight: 'bold',
+        maxWidth: 980,
+      });
+      const headerSubEl = renderVectorText(
+        `PAGE 1 OF ${pageCount}  -  HIGH-RESOLUTION ${format.toUpperCase()} RENDER`,
+        {
+          x: 110,
+          y: 155,
+          size: 15,
+          fill: '#38bdf8',
+          weight: 'bold',
+          maxWidth: 980,
+        }
+      );
+      const titleEl = renderVectorText(cleanTitle, {
+        x: 110,
+        y: 268,
+        size: 34,
+        fill: '#0f172a',
+        weight: 'bold',
+        maxWidth: 980,
+      });
+      const metaLineEl = renderVectorText(
+        `Author: ${cleanAuthor}  -  Pages: ${pageCount}  -  Rendered: ${new Date().toLocaleDateString()}`,
+        {
+          x: 110,
+          y: 312,
+          size: 17,
+          fill: '#64748b',
+          maxWidth: 980,
+        }
+      );
+      const sectionHeaderEl = renderVectorText(
+        bodyText ? 'Document Page 1 Content' : 'Document Information',
+        {
+          x: 156,
+          y: 446,
+          size: 18,
+          fill: '#1e293b',
+          weight: 'bold',
+          maxWidth: 880,
+        }
+      );
+      const bodyEls = contentLines
+        .map((line, idx) =>
+          line
+            ? renderVectorText(line, {
+                x: 156,
+                y: 515 + idx * 36,
+                size: 20,
+                fill: '#334155',
+                maxWidth: 890,
+              })
+            : ''
+        )
+        .join('\n  ');
+      const footerEl = renderVectorText(
+        `Rendered by DocuMorph Document Suite  -  Page 1 of ${pageCount}  -  ${fileName}`,
+        {
+          x: 600,
+          y: 1605,
+          size: 14,
+          fill: '#64748b',
+          align: 'center',
+          maxWidth: 1000,
+        }
+      );
 
       const svg = `
 <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
@@ -393,58 +489,28 @@ export const pdfService = {
       <stop offset="0%" stop-color="#0f172a" />
       <stop offset="100%" stop-color="#1e293b" />
     </linearGradient>
-    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="110%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-opacity="0.06" />
-    </filter>
   </defs>
 
-  <!-- Background Canvas -->
   <rect width="100%" height="100%" fill="#f8fafc" />
-
-  <!-- Document Page Card -->
-  <rect x="60" y="60" width="1080" height="1577" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2" filter="url(#cardShadow)" />
-
-  <!-- Top Accent Bar -->
+  <rect x="60" y="60" width="1080" height="1577" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="2" />
   <path d="M 60 76 Q 60 60 76 60 L 1124 60 Q 1140 60 1140 76 L 1140 180 L 60 180 Z" fill="url(#headerGrad)" />
-  <text x="110" y="125" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="800" fill="#ffffff" letter-spacing="1">DOCUMORPH DOCUMENT EXPORT</text>
-  <text x="110" y="155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" fill="#38bdf8" font-weight="600">PAGE 1 OF ${pageCount} • HIGH-RESOLUTION IMAGE RENDER</text>
 
-  <!-- Document Details -->
-  <text x="110" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="36" font-weight="700" fill="#0f172a">${cleanTitle}</text>
-  <text x="110" y="315" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" fill="#64748b">Author: ${cleanAuthor} • Rendered: ${new Date().toLocaleDateString()}</text>
-  
-  <line x1="110" y1="350" x2="1090" y2="350" stroke="#e2e8f0" stroke-width="2" />
+  ${headerTitleEl}
+  ${headerSubEl}
+  ${titleEl}
+  ${metaLineEl}
 
-  <!-- Document Content Preview Area -->
-  <rect x="110" y="390" width="980" height="1060" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" />
-  
-  <rect x="150" y="440" width="900" height="40" rx="6" fill="#e2e8f0" opacity="0.7" />
-  <text x="170" y="466" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600" fill="#334155">Extracted Document Stream &amp; Structure</text>
-  
-  <text x="170" y="530" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="600" fill="#1e293b">Document Information:</text>
-  <text x="170" y="570" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" fill="#475569">• Total Document Pages: ${pageCount}</text>
-  <text x="170" y="605" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" fill="#475569">• Source File: ${fileName}</text>
-  <text x="170" y="640" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" fill="#475569">• Export Format: ${format.toUpperCase()} (${width}x${height} px)</text>
-  <text x="170" y="675" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" fill="#475569">• Rendering Engine: DocuMorph High-Fidelity Rasterizer</text>
+  <line x1="110" y1="348" x2="1090" y2="348" stroke="#e2e8f0" stroke-width="2" />
 
-  <!-- Visual placeholder lines simulating formatted document text -->
-  <rect x="170" y="730" width="860" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="765" width="780" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="800" width="820" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="835" width="650" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
+  <rect x="110" y="388" width="980" height="1120" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" />
+  <rect x="136" y="414" width="928" height="48" rx="8" fill="#e2e8f0" opacity="0.85" />
+  ${sectionHeaderEl}
 
-  <rect x="170" y="900" width="860" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="935" width="840" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="970" width="700" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
+  ${bodyEls}
 
-  <rect x="170" y="1035" width="860" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-  <rect x="170" y="1070" width="750" height="16" rx="4" fill="#cbd5e1" opacity="0.6" />
-
-  <!-- Footer -->
-  <rect x="60" y="1560" width="1080" height="77" rx="0" fill="#f1f5f9" />
-  <text x="600" y="1605" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" fill="#94a3b8" text-anchor="middle">Rendered by DocuMorph Document Suite • Page 1 of ${pageCount}</text>
-</svg>
-      `;
+  <path d="M 60 1560 L 1140 1560 L 1140 1621 Q 1140 1637 1124 1637 L 76 1637 Q 60 1637 60 1621 Z" fill="#f1f5f9" />
+  ${footerEl}
+</svg>`;
 
       return await rasterizeSvgOrFallback(svg, format, {
         title: cleanTitle,
